@@ -21,15 +21,11 @@ phases:
   pre_build:
     commands:
       - 'export NEW_LAUNCH_TEMPLATE_NAME=new-launch-template-$(date +%s)'
-
-      # ✅ tag:Name 들어간 곳들은 YAML 오해 방지 위해 전체를 작은따옴표로 감쌈
       - 'export SECURITY_GROUP_ID=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=${SECURITY_GROUP_NAME}" --query "SecurityGroups[0].GroupId" --output text)'
       - 'export VPC_ID=$(aws ec2 describe-vpcs --filters "Name=tag:Name,Values=${VPC_NAME}" --query "Vpcs[0].VpcId" --output text)'
       - 'export TARGET_GROUP_ARN=$(aws elbv2 describe-target-groups --names "${TARGET_GROUP_NAME}" --query "TargetGroups[0].TargetGroupArn" --output text)'
-
       - 'echo "Retrieving private subnets for VPC..."'
       - 'export SUBNETS=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" "Name=tag:Name,Values=private*" --query "Subnets[*].SubnetId" --output text | tr "\t" "," | sed "s/,$//")'
-
       - 'echo "Determining current ASG version..."'
       - |
         cat > /tmp/determine_asg_version.sh <<'EOF'
@@ -82,7 +78,6 @@ phases:
     commands:
       - 'echo "Checking for existing ASGs..."'
       - 'ACTIVE_ASG=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "${BLUE_ASG_NAME:-}" "${GREEN_ASG_NAME}" --query "AutoScalingGroups[?DesiredCapacity>\`0\`].AutoScalingGroupName" --output text)'
-
       - |
         if [ -z "$ACTIVE_ASG" ]; then
           echo "No active ASG found. Initializing..."
@@ -93,12 +88,9 @@ phases:
           IS_INITIAL_DEPLOYMENT=false
           TARGET_ASG_NAME="$GREEN_ASG_NAME"
         fi
-
         export TARGET_ASG_NAME IS_INITIAL_DEPLOYMENT
-
       - 'echo "Creating new Launch Template..."'
       - 'USER_DATA_B64=$(base64 -w 0 /tmp/userdata.sh 2>/dev/null || (base64 /tmp/userdata.sh | tr -d "\n"))'
-
       - |
         aws ec2 create-launch-template \
           --launch-template-name "$NEW_LAUNCH_TEMPLATE_NAME" \
@@ -110,10 +102,8 @@ phases:
             \"SecurityGroupIds\": [\"$SECURITY_GROUP_ID\"],
             \"UserData\": \"$USER_DATA_B64\"
           }"
-
       - 'export NEW_LAUNCH_TEMPLATE_ID=$(aws ec2 describe-launch-templates --launch-template-names "$NEW_LAUNCH_TEMPLATE_NAME" --query "LaunchTemplates[0].LaunchTemplateId" --output text)'
       - 'echo "Launch Template created: $NEW_LAUNCH_TEMPLATE_ID"'
-
       - 'echo "Creating Auto Scaling Group: $TARGET_ASG_NAME"'
       - |
         aws autoscaling create-auto-scaling-group \
@@ -125,13 +115,10 @@ phases:
           --target-group-arns "$TARGET_GROUP_ARN" \
           --vpc-zone-identifier "$SUBNETS" \
           --tags "Key=Name,Value=$TARGET_ASG_NAME,PropagateAtLaunch=true" "Key=Service,Value=$SERVICE_NAME,PropagateAtLaunch=true"
-
       - 'sleep 30'
-
       - 'echo "Getting instance IDs for ASG: $TARGET_ASG_NAME"'
       - 'export INSTANCE_IDS=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$TARGET_ASG_NAME" --query "AutoScalingGroups[0].Instances[*].InstanceId" --output text)'
       - 'export DESIRED_CAPACITY=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$TARGET_ASG_NAME" --query "AutoScalingGroups[0].DesiredCapacity" --output text)'
-
       - 'echo "Performing health checks on the new ASG..."'
       - |
         MAX_RETRIES=10
@@ -164,7 +151,6 @@ phases:
 
         export HEALTHY_INSTANCES
         echo "HEALTHY_INSTANCES=$HEALTHY_INSTANCES / DESIRED_CAPACITY=$DESIRED_CAPACITY"
-
       - |
         if [ "$IS_INITIAL_DEPLOYMENT" = "false" ]; then
           if [ $HEALTHY_INSTANCES -eq $(echo $INSTANCE_IDS | wc -w) ]; then
