@@ -16,34 +16,181 @@ phases:
   install:
     commands:
       - aws --version
+      - jq --version || true
 
   pre_build:
     commands:
-      - 'export NEW_LAUNCH_TEMPLATE_NAME=new-launch-template-$(date +%s)'
+      - export NEW_LAUNCH_TEMPLATE_NAME=new-launch-template-$(date +%s)
 
-      - 'export SECURITY_GROUP_ID=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=${SECURITY_GROUP_NAME}" --query "SecurityGroups[0].GroupId" --output text)'
-      - 'export VPC_ID=$(aws ec2 describe-vpcs --filters "Name=tag:Name,Values=${VPC_NAME}" --query "Vpcs[0].VpcId" --output text)'
-      - 'export TARGET_GROUP_ARN=$(aws elbv2 describe-target-groups --names "${TARGET_GROUP_NAME}" --query "TargetGroups[0].TargetGroupArn" --output text)'
+      - export SECURITY_GROUP_ID=$(aws ec2 describe-security-groups --filters "Name=group-name,Values=${SECURITY_GROUP_NAME}" --query "SecurityGroups[0].GroupId" --output text)
+      - export VPC_ID=$(aws ec2 describe-vpcs --filters "Name=tag:Name,Values=${VPC_NAME}" --query "Vpcs[0].VpcId" --output text)
+      - export TARGET_GROUP_ARN=$(aws elbv2 describe-target-groups --names "${TARGET_GROUP_NAME}" --query "TargetGroups[0].TargetGroupArn" --output text)
 
       - echo "Retrieving private subnets for VPC..."
-      - 'export SUBNETS=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" "Name=tag:Name,Values=private*" --query "Subnets[*].SubnetId" --output text | tr "\t" "," | sed "s/,$//")'
+      - export SUBNETS=$(aws ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" "Name=tag:Name,Values=private*" --query "Subnets[*].SubnetId" --output text | tr '\t' ',' | sed 's/,$//')
 
+      # ✅ 버전 계산은 스크립트로 분리(줄바꿈 깨짐 방지)
       - echo "Determining current ASG version..."
       - |
-        highest_version=$(aws autoscaling describe-auto-scaling-groups \
-          --query "AutoScalingGroups[?starts_with(AutoScalingGroupName, \`$SERVICE_NAME\`)].AutoScalingGroupName" \
-          --output json | \
-          jq -r ".[] | select(startswith(\"${SERVICE_NAME}-\")) | sub(\"^${SERVICE_NAME}-0*\"; \"\")" | \
-          sort -nr | \
-          head -n 1)
+        cat > /tmp/determine_asg_version.sh <<'EOF'
+        #!/usr/bin/env bash
+        set -euo pipefail
 
-        if [ -z "$highest_version" ] || [ "$highest_version" = "null" ]; then
-          VERSION=0000
+        # SERVICE_NAME env required
+        : "${SERVICE_NAME:?SERVICE_NAME is required}"
+
+        # 가져오기
+        names_json=$(aws autoscaling describe-auto-scaling-groups \
+          --query "AutoScalingGroups[?starts_with(AutoScalingGroupName, \`${SERVICE_NAME}\`)].AutoScalingGroupName" \
+          --output json)
+
+        # 가장 큰 버전 추출 (demoapp-0001 같은 형식 가정)
+        highest_version=$(echo "$names_json" | jq -r ".[] | select(startswith(\"${SERVICE_NAME}-\")) | sub(\"^${SERVICE_NAME}-0*\"; \"\")" \
+          | sort -nr | head -n 1 || true)
+
+        if [ -z "${highest_version}" ] || [ "${highest_version}" = "null" ]; then
+          VERSION="0000"
+          BLUE_ASG_NAME=""
         else
-          VERSION=$(printf "%04d" "$highest_version")
+          VERSION=$(printf "%04d" "${highest_version}")
           BLUE_ASG_NAME="${SERVICE_NAME}-${VERSION}"
-          echo "Old ASG version - ${BLUE_ASG_NAME}"
-          VERSION=$(printf "%04d" $((10#$VERSION + 1)))
+          VERSION=$(printf "%04d" $((10#${VERSION} + 1)))
         fi
 
-        GREEN_ASG_NAME="${
+        GREEN_ASG_NAME="${SERVICE_NAME}-${VERSION}"
+
+        echo "Computed:"
+        echo "  BLUE_ASG_NAME=${BLUE_ASG_NAME}"
+        echo "  GREEN_ASG_NAME=${GREEN_ASG_NAME}"
+
+        # CodeBuild 단계 간 변수 전달 (BASH_ENV 사용)
+        {
+          echo "export VERSION=${VERSION}"
+          echo "export BLUE_ASG_NAME=${BLUE_ASG_NAME}"
+          echo "export GREEN_ASG_NAME=${GREEN_ASG_NAME}"
+        } >> "${BASH_ENV}"
+        EOF
+      - chmod +x /tmp/determine_asg_version.sh
+      - /tmp/determine_asg_version.sh
+      - echo "Old ASG version - ${BLUE_ASG_NAME:-none}"
+      - echo "New ASG version - ${GREEN_ASG_NAME}"
+
+  build:
+    commands:
+      - echo "Creating User Data script..."
+      - cp deployment.sh /tmp/userdata.sh
+      - sed -i "s|DEPLOY_SERVICE_NAME|$SERVICE_NAME|g" /tmp/userdata.sh
+      - sed -i "s|JAR_PATH|$S3_JAR_PATH|g" /tmp/userdata.sh
+
+  post_build:
+    commands:
+      - echo "Checking for existing ASGs..."
+      - ACTIVE_ASG=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "${BLUE_ASG_NAME:-}" "${GREEN_ASG_NAME}" --query 'AutoScalingGroups[?DesiredCapacity>`0`].AutoScalingGroupName' --output text)
+
+      - |
+        if [ -z "$ACTIVE_ASG" ]; then
+          echo "No active ASG found. Initializing..."
+          TARGET_ASG_NAME="$GREEN_ASG_NAME"
+          IS_INITIAL_DEPLOYMENT=true
+        else
+          echo "Active ASG found: $ACTIVE_ASG"
+          IS_INITIAL_DEPLOYMENT=false
+          TARGET_ASG_NAME="$GREEN_ASG_NAME"
+        fi
+
+        export TARGET_ASG_NAME IS_INITIAL_DEPLOYMENT
+
+      - echo "Creating new Launch Template..."
+      - USER_DATA_B64=$(base64 -w 0 /tmp/userdata.sh 2>/dev/null || (base64 /tmp/userdata.sh | tr -d '\n'))
+
+      - |
+        aws ec2 create-launch-template \
+          --launch-template-name "$NEW_LAUNCH_TEMPLATE_NAME" \
+          --version-description "v1" \
+          --launch-template-data "{
+            \"ImageId\": \"ami-0c2acfcb2ac4d02a0\",
+            \"InstanceType\": \"$INSTANCE_TYPE\",
+            \"IamInstanceProfile\": {\"Name\": \"$PROFILE_NAME\"},
+            \"SecurityGroupIds\": [\"$SECURITY_GROUP_ID\"],
+            \"UserData\": \"$USER_DATA_B64\"
+          }"
+
+      - export NEW_LAUNCH_TEMPLATE_ID=$(aws ec2 describe-launch-templates --launch-template-names "$NEW_LAUNCH_TEMPLATE_NAME" --query "LaunchTemplates[0].LaunchTemplateId" --output text)
+      - echo "Launch Template created: $NEW_LAUNCH_TEMPLATE_ID"
+
+      - echo "Creating Auto Scaling Group: $TARGET_ASG_NAME"
+      - |
+        aws autoscaling create-auto-scaling-group \
+          --auto-scaling-group-name "$TARGET_ASG_NAME" \
+          --launch-template "LaunchTemplateId=$NEW_LAUNCH_TEMPLATE_ID,Version=1" \
+          --min-size 1 \
+          --max-size 3 \
+          --desired-capacity 1 \
+          --target-group-arns "$TARGET_GROUP_ARN" \
+          --vpc-zone-identifier "$SUBNETS" \
+          --tags "Key=Name,Value=$TARGET_ASG_NAME,PropagateAtLaunch=true" "Key=Service,Value=$SERVICE_NAME,PropagateAtLaunch=true"
+
+      - sleep 30
+
+      - echo "Getting instance IDs for ASG: $TARGET_ASG_NAME"
+      - export INSTANCE_IDS=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$TARGET_ASG_NAME" --query 'AutoScalingGroups[0].Instances[*].InstanceId' --output text)
+      - export DESIRED_CAPACITY=$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$TARGET_ASG_NAME" --query 'AutoScalingGroups[0].DesiredCapacity' --output text)
+
+      - echo "Performing health checks on the new ASG..."
+      - |
+        MAX_RETRIES=10
+        RETRY_INTERVAL=30
+        ATTEMPTS=0
+        HEALTHY_INSTANCES=0
+
+        while [ $ATTEMPTS -lt $MAX_RETRIES ]; do
+          HEALTHY_INSTANCES=0
+          for INSTANCE_ID in $INSTANCE_IDS; do
+            INSTANCE_HEALTH=$(aws elbv2 describe-target-health \
+              --target-group-arn "$TARGET_GROUP_ARN" \
+              --targets Id="$INSTANCE_ID" \
+              --query 'TargetHealthDescriptions[0].TargetHealth.State' \
+              --output text)
+            if [ "$INSTANCE_HEALTH" = "healthy" ]; then
+              HEALTHY_INSTANCES=$((HEALTHY_INSTANCES + 1))
+            fi
+          done
+
+          if [ $HEALTHY_INSTANCES -eq $DESIRED_CAPACITY ]; then
+            echo "All instances are healthy."
+            break
+          fi
+
+          echo "Not all instances are healthy. Retrying in $RETRY_INTERVAL seconds..."
+          sleep $RETRY_INTERVAL
+          ATTEMPTS=$((ATTEMPTS + 1))
+        done
+
+        export HEALTHY_INSTANCES
+        echo "HEALTHY_INSTANCES=$HEALTHY_INSTANCES / DESIRED_CAPACITY=$DESIRED_CAPACITY"
+
+      - |
+        if [ "$IS_INITIAL_DEPLOYMENT" = "false" ]; then
+          if [ $HEALTHY_INSTANCES -eq $(echo $INSTANCE_IDS | wc -w) ]; then
+            echo "All instances are healthy. Proceeding with ASG deletion."
+            for group in $(aws autoscaling describe-auto-scaling-groups \
+              --query "AutoScalingGroups[?starts_with(AutoScalingGroupName, '${SERVICE_NAME}')].AutoScalingGroupName" \
+              --output text); do
+              if [ "$group" != "$GREEN_ASG_NAME" ]; then
+                aws autoscaling delete-auto-scaling-group --auto-scaling-group-name "$group" --force-delete
+                echo "Deleted Auto Scaling Group: $group"
+              else
+                echo "Skipped Auto Scaling Group: $group (matches GREEN_ASG_NAME)"
+              fi
+            done
+          else
+            echo "Not all instances are healthy after retries. Aborting ASG deletion."
+            exit 1
+          fi
+        else
+          echo "Initial deployment: skipping ASG deletion."
+        fi
+
+artifacts:
+  files:
+    - '**/*'
